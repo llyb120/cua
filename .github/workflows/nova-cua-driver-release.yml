@@ -117,8 +117,26 @@ jobs:
   build-macos-universal:
     name: darwin-universal
     needs: meta
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
+      - name: Select Xcode 26 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE26="$(python3 -c 'import glob, re
+cands = glob.glob("/Applications/Xcode_26*.app")
+key = lambda p: [int(x) for x in re.findall(r"\d+", p)]
+print(max(cands, key=key) if cands else "")')"
+          if [ -n "${XCODE26}" ]; then
+            echo "Selecting ${XCODE26}"
+            sudo xcode-select -s "${XCODE26}/Contents/Developer"
+            echo "DEVELOPER_DIR=${XCODE26}/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No Xcode_26*.app found on runner; listing /Applications:"
+            ls -d /Applications/Xcode*.app || true
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
