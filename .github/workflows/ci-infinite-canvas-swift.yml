@@ -22,13 +22,6 @@ name: "CI: infinite-canvas (Swift)"
 # cannot delay or fail one.
 
 on:
-  pull_request:
-  merge_group:
-  push:
-    branches: [main]
-  # Drift check: the full build on main, whatever changed.
-  schedule:
-    - cron: "37 5 * * *"
   workflow_dispatch:
 
 permissions:

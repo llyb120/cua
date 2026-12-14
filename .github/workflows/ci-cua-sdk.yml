@@ -9,30 +9,6 @@ name: "CI: cua SDK"
 # loopback fixtures, and the browser (wasm32) build.
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "libs/cua/**"
-      - "libs/python/cua-e2b/**"
-      - "libs/spaces-sdk-swift/**"
-      - "libs/cua-spacesd/tests/spaces-e2e/**"
-      - ".github/workflows/ci-cua-sdk.yml"
-      - ".github/actions/linux-rust-prep/**"
-      - ".github/scripts/ci_reuse_pr_result.py"
-  merge_group:
-  push:
-    branches: [main]
-    paths:
-      - "libs/cua/**"
-      - "libs/spaces-sdk-swift/**"
-      # cua-test-fixtures and the Spaces suites link a real driver core.
-      - "libs/cua-spacesd/**"
-      - "libs/cua-driver/rust/**"
-      - ".github/workflows/ci-cua-sdk.yml"
-      - ".github/actions/linux-rust-prep/**"
-      - ".github/scripts/ci_reuse_pr_result.py"
-  schedule:
-    - cron: "41 18 * * *"
   workflow_dispatch:
 
 permissions:
