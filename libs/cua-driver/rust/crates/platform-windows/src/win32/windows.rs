@@ -637,6 +637,52 @@ pub(crate) fn topmost_same_process_overlay_at_point(target: u64, sx: i32, sy: i3
     scan.same_process_overlays.into_iter().last()
 }
 
+fn is_non_interactive_tooltip_overlay(style: u32, ex_style: u32, class: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WS_DISABLED;
+    (style & WS_DISABLED.0) != 0
+        || (ex_style & WS_EX_TRANSPARENT.0) != 0
+        || class.eq_ignore_ascii_case("tooltips_class32")
+}
+
+/// Return all visible, interactive same-process floating popups / owned
+/// overlays stacked above `target` (e.g. emoji pickers, dropdowns, context
+/// menus), excluding disabled helpers and non-interactive tooltips.
+pub(crate) fn interactive_same_process_overlays(target: u64) -> Vec<u64> {
+    let target_hwnd = HWND(target as *mut _);
+    if target == 0 || !unsafe { IsWindow(Some(target_hwnd)) }.as_bool() {
+        return Vec::new();
+    }
+    let root = unsafe { GetAncestor(target_hwnd, GA_ROOT) };
+    let root = if root.0.is_null() { target_hwnd } else { root };
+    let root_u64 = root.0 as usize as u64;
+    let Some(target_pid) = window_owner_pid(root_u64) else {
+        return Vec::new();
+    };
+    let mut overlays = Vec::new();
+    let mut cursor = unsafe { GetWindow(root, GW_HWNDPREV) }.ok();
+    let mut visited = 0usize;
+    while let Some(above) = cursor.filter(|h| !h.is_invalid()) {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        cursor = unsafe { GetWindow(above, GW_HWNDPREV) }.ok();
+        if classify_top_level_above(root_u64, target_pid, above, None)
+            != AboveWindowKind::SameProcessOverlay
+        {
+            continue;
+        }
+        let style = unsafe { GetWindowLongPtrW(above, GWL_STYLE) } as u32;
+        let ex_style = unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32;
+        let class = window_class_name(above);
+        if is_non_interactive_tooltip_overlay(style, ex_style, &class) {
+            continue;
+        }
+        overlays.push(above.0 as usize as u64);
+    }
+    overlays
+}
+
 /// Whether `hwnd` is destroyed or hidden.
 pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     let native = HWND(hwnd as *mut _);
@@ -1420,6 +1466,32 @@ mod exact_window_tests {
             (2017, 80, 3063, 840),
             (0, 0, 1920, 1080)
         ));
+    }
+
+    #[test]
+    fn non_interactive_tooltip_overlay_filter_excludes_tooltips_and_disabled() {
+        use super::is_non_interactive_tooltip_overlay;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        };
+        assert!(is_non_interactive_tooltip_overlay(0, 0, "tooltips_class32"));
+        assert!(is_non_interactive_tooltip_overlay(0, 0, "TOOLTIPS_CLASS32"));
+        assert!(is_non_interactive_tooltip_overlay(
+            WS_DISABLED.0,
+            0,
+            "WeWorkPopup"
+        ));
+        assert!(is_non_interactive_tooltip_overlay(
+            0,
+            WS_EX_TRANSPARENT.0,
+            "WeWorkPopup"
+        ));
+        assert!(!is_non_interactive_tooltip_overlay(
+            0,
+            WS_EX_NOACTIVATE.0,
+            "WeWorkEmojiPicker"
+        ));
+        assert!(!is_non_interactive_tooltip_overlay(0, 0, "#32768"));
     }
 }
 
