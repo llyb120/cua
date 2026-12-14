@@ -2,8 +2,8 @@ name: "Nova Fork: Build & Release Cua Driver"
 
 # Self-contained cross-platform release workflow for Nova's bundled fork (llyb120/cua).
 # Uses only the built-in GITHUB_TOKEN — no Apple Developer certs or Release-Please secrets required.
-# Windows + Linux publish immediately without waiting on macOS runner queues;
-# darwin-universal attaches to the same Release whenever build-macos-universal finishes.
+# Windows is the primary package and publishes immediately; Linux and macOS build in parallel
+# without blocking Windows and attach to the same Release whenever they complete.
 
 on:
   push:
@@ -16,8 +16,13 @@ on:
         required: false
         default: ""
         type: string
+      skip_linux:
+        description: "Skip Linux builds"
+        required: false
+        default: false
+        type: boolean
       skip_macos:
-        description: "Skip darwin-universal build (publish Windows & Linux only)"
+        description: "Skip macOS universal build"
         required: false
         default: false
         type: boolean
@@ -68,7 +73,7 @@ jobs:
           echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
   build-windows:
-    name: windows-${{ matrix.arch }}
+    name: windows-${{ matrix.arch }} (primary)
     needs: meta
     runs-on: windows-latest
     timeout-minutes: 30
@@ -122,11 +127,103 @@ jobs:
           path: libs/cua-driver/rust/release/cua-driver-rs-*-windows-${{ matrix.arch }}-binary.zip
           if-no-files-found: error
 
+  publish-windows:
+    name: publish GitHub Release (Windows primary)
+    needs: [meta, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: nova-cua-release-write-${{ needs.meta.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cua-windows-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums, release-meta.json & release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          ARCHIVES=(cua-driver-rs-*)
+          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+            echo "::error::No Windows archives found to publish."
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python3 - <<'PY' > notes.md
+          import json, os, pathlib, re
+          tag = os.environ["TAG"]
+          ver = os.environ["VERSION"]
+          sha = os.environ["SHA"]
+          lines = pathlib.Path("SHA256SUMS.txt").read_text().strip().splitlines()
+          digests = {}
+          assets = {}
+          for line in lines:
+              h, fname = line.split()
+              m = re.search(r"cua-driver-rs-[^-]+-(.+)-binary\.(?:zip|tar\.gz)$", fname)
+              if m:
+                  target = m.group(1)
+                  digests[target] = h
+                  assets[target] = {"file": fname, "sha256": h}
+          meta = {
+              "version": ver,
+              "tag": tag,
+              "commit": sha,
+              "assets": assets,
+          }
+          pathlib.Path("release-meta.json").write_text(
+              json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          print(f"Prebuilt Cua Driver `{ver}` for Nova from commit `{sha}`.\n")
+          print("Included targets: " + ", ".join(sorted(assets)) + "\n")
+          print("```python")
+          print(f'VERSION = "{ver}"')
+          print(f'FORK_COMMIT = "{sha}"')
+          print(f'RELEASE_TAG = "{tag}"')
+          print("DIGESTS = {")
+          for k in sorted(digests):
+              print(f'    "{k}": "{digests[k]}",')
+          print("}")
+          print("```")
+          PY
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/cua-driver-rs-* dist/SHA256SUMS.txt dist/release-meta.json --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file dist/notes.md --latest
+          else
+            gh release create "$TAG" dist/cua-driver-rs-* dist/SHA256SUMS.txt dist/release-meta.json \
+              --repo "$REPO" \
+              --target "$SHA" \
+              --latest \
+              --title "Nova Cua Driver ${VERSION} (${TAG})" \
+              --notes-file dist/notes.md
+          fi
+
   build-linux:
-    name: linux-${{ matrix.arch }}
+    name: linux-${{ matrix.arch }} (addon)
     needs: meta
+    if: ${{ inputs.skip_linux != true }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -197,64 +294,65 @@ jobs:
           path: libs/cua-driver/rust/release/cua-driver-rs-*-linux-${{ matrix.arch }}-binary.tar.gz
           if-no-files-found: error
 
-  publish-core:
-    name: publish GitHub Release (Windows & Linux)
-    needs: [meta, build-windows, build-linux]
-    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success') }}
+  attach-linux:
+    name: attach Linux to Release
+    needs: [meta, publish-windows, build-linux]
+    if: ${{ !cancelled() && needs.publish-windows.result == 'success' && inputs.skip_linux != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: nova-cua-release-write-${{ needs.meta.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: cua-windows-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
           pattern: cua-linux-*
-          path: dist
+          path: addon-dist
           merge-multiple: true
-      - name: Generate checksums, release-meta.json & release notes
+      - name: Merge Linux archives into Release metadata & upload
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           SHA: ${{ needs.meta.outputs.sha }}
         run: |
           set -euo pipefail
-          cd dist
           shopt -s nullglob
-          ARCHIVES=(cua-driver-rs-*)
-          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
-            echo "::error::No Windows or Linux archives found to publish."
-            exit 1
+          NEW_FILES=(addon-dist/cua-driver-rs-*-linux-*.tar.gz)
+          if [ "${#NEW_FILES[@]}" -eq 0 ]; then
+            echo "No Linux archives built; skipping attach."
+            exit 0
           fi
-          sha256sum "${ARCHIVES[@]}" | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          mkdir -p merged
+          gh release download "$TAG" --repo "$REPO" -p "SHA256SUMS.txt" -p "release-meta.json" -D merged || true
+          cp "${NEW_FILES[@]}" merged/
+          cd merged
           python3 - <<'PY' > notes.md
-          import json, os, pathlib, re
+          import hashlib, json, os, pathlib, re
           tag = os.environ["TAG"]
           ver = os.environ["VERSION"]
           sha = os.environ["SHA"]
-          lines = pathlib.Path("SHA256SUMS.txt").read_text().strip().splitlines()
-          digests = {}
-          assets = {}
-          for line in lines:
-              h, fname = line.split()
+          entries = {}
+          sums_path = pathlib.Path("SHA256SUMS.txt")
+          if sums_path.is_file():
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) == 2:
+                      entries[parts[1]] = parts[0]
+          for p in sorted(pathlib.Path(".").glob("cua-driver-rs-*-linux-*.tar.gz")):
+              entries[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+          sums_path.write_text("\n".join(f"{entries[f]}  {f}" for f in sorted(entries)) + "\n", encoding="utf-8")
+          digests, assets = {}, {}
+          for fname in sorted(entries):
+              h = entries[fname]
               m = re.search(r"cua-driver-rs-[^-]+-(.+)-binary\.(?:zip|tar\.gz)$", fname)
               if m:
-                  target = m.group(1)
-                  digests[target] = h
-                  assets[target] = {"file": fname, "sha256": h}
-          meta = {
-              "version": ver,
-              "tag": tag,
-              "commit": sha,
-              "assets": assets,
-          }
-          pathlib.Path("release-meta.json").write_text(
-              json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-          )
+                  digests[m.group(1)] = h
+                  assets[m.group(1)] = {"file": fname, "sha256": h}
+          meta = {"version": ver, "tag": tag, "commit": sha, "assets": assets}
+          pathlib.Path("release-meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           print(f"Prebuilt Cua Driver `{ver}` for Nova from commit `{sha}`.\n")
           print("Included targets: " + ", ".join(sorted(assets)) + "\n")
           print("```python")
@@ -267,31 +365,13 @@ jobs:
           print("}")
           print("```")
           PY
+          cat SHA256SUMS.txt
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Create or update GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-          SHA: ${{ needs.meta.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/cua-driver-rs-* dist/SHA256SUMS.txt dist/release-meta.json --repo "$REPO" --clobber
-            gh release edit "$TAG" --repo "$REPO" --notes-file dist/notes.md --latest
-          else
-            gh release create "$TAG" dist/cua-driver-rs-* dist/SHA256SUMS.txt dist/release-meta.json \
-              --repo "$REPO" \
-              --target "$SHA" \
-              --latest \
-              --title "Nova Cua Driver ${VERSION} (${TAG})" \
-              --notes-file dist/notes.md
-          fi
+          gh release upload "$TAG" cua-driver-rs-*-linux-*.tar.gz SHA256SUMS.txt release-meta.json --repo "$REPO" --clobber
+          gh release edit "$TAG" --repo "$REPO" --notes-file notes.md
 
   build-macos-universal:
-    name: darwin-universal (non-blocking)
+    name: darwin-universal (addon)
     needs: meta
     if: ${{ inputs.skip_macos != true }}
     runs-on: macos-latest
@@ -370,15 +450,18 @@ jobs:
 
   attach-macos:
     name: attach darwin-universal to Release
-    needs: [meta, publish-core, build-macos-universal]
-    if: ${{ !cancelled() && needs.publish-core.result == 'success' && needs.build-macos-universal.outputs.built == 'true' }}
+    needs: [meta, publish-windows, build-macos-universal]
+    if: ${{ !cancelled() && needs.publish-windows.result == 'success' && needs.build-macos-universal.outputs.built == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: nova-cua-release-write-${{ needs.meta.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: cua-darwin-universal
-          path: macos-dist
+          path: addon-dist
       - name: Merge darwin-universal into Release metadata & upload
         shell: bash
         env:
@@ -391,14 +474,13 @@ jobs:
           set -euo pipefail
           mkdir -p merged
           gh release download "$TAG" --repo "$REPO" -p "SHA256SUMS.txt" -p "release-meta.json" -D merged || true
-          cp macos-dist/cua-driver-rs-*-darwin-universal-binary.tar.gz merged/
+          cp addon-dist/cua-driver-rs-*-darwin-universal-binary.tar.gz merged/
           cd merged
           python3 - <<'PY' > notes.md
           import hashlib, json, os, pathlib, re
           tag = os.environ["TAG"]
           ver = os.environ["VERSION"]
           sha = os.environ["SHA"]
-
           entries = {}
           sums_path = pathlib.Path("SHA256SUMS.txt")
           if sums_path.is_file():
@@ -406,33 +488,18 @@ jobs:
                   parts = line.strip().split()
                   if len(parts) == 2:
                       entries[parts[1]] = parts[0]
-
           for p in sorted(pathlib.Path(".").glob("cua-driver-rs-*-darwin-universal-binary.tar.gz")):
-              h = hashlib.sha256(p.read_bytes()).hexdigest()
-              entries[p.name] = h
-
-          sums_lines = [f"{entries[fname]}  {fname}" for fname in sorted(entries)]
-          sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
-
-          digests = {}
-          assets = {}
+              entries[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
+          sums_path.write_text("\n".join(f"{entries[f]}  {f}" for f in sorted(entries)) + "\n", encoding="utf-8")
+          digests, assets = {}, {}
           for fname in sorted(entries):
               h = entries[fname]
               m = re.search(r"cua-driver-rs-[^-]+-(.+)-binary\.(?:zip|tar\.gz)$", fname)
               if m:
-                  target = m.group(1)
-                  digests[target] = h
-                  assets[target] = {"file": fname, "sha256": h}
-
-          meta = {
-              "version": ver,
-              "tag": tag,
-              "commit": sha,
-              "assets": assets,
-          }
-          pathlib.Path("release-meta.json").write_text(
-              json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-          )
+                  digests[m.group(1)] = h
+                  assets[m.group(1)] = {"file": fname, "sha256": h}
+          meta = {"version": ver, "tag": tag, "commit": sha, "assets": assets}
+          pathlib.Path("release-meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           print(f"Prebuilt Cua Driver `{ver}` for Nova from commit `{sha}`.\n")
           print("Included targets: " + ", ".join(sorted(assets)) + "\n")
           print("```python")
@@ -448,4 +515,4 @@ jobs:
           cat SHA256SUMS.txt
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
           gh release upload "$TAG" cua-driver-rs-*-darwin-universal-binary.tar.gz SHA256SUMS.txt release-meta.json --repo "$REPO" --clobber
-          gh release edit "$TAG" --repo "$REPO" --notes-file notes.md --latest
+          gh release edit "$TAG" --repo "$REPO" --notes-file notes.md
