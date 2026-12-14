@@ -2,7 +2,8 @@ name: "Nova Fork: Build & Release Cua Driver"
 
 # Self-contained cross-platform release workflow for Nova's bundled fork (llyb120/cua).
 # Uses only the built-in GITHUB_TOKEN — no Apple Developer certs or Release-Please secrets required.
-# Produces the exact 5 binary archives consumed by Nova's `scripts/prepare_cua.py` plus SHA256SUMS.txt.
+# Windows + Linux publish immediately without waiting on macOS runner queues;
+# darwin-universal attaches to the same Release whenever build-macos-universal finishes.
 
 on:
   push:
@@ -15,6 +16,11 @@ on:
         required: false
         default: ""
         type: string
+      skip_macos:
+        description: "Skip darwin-universal build (publish Windows & Linux only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -34,6 +40,7 @@ jobs:
   meta:
     name: resolve version & release tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -64,6 +71,7 @@ jobs:
     name: windows-${{ matrix.arch }}
     needs: meta
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -114,80 +122,11 @@ jobs:
           path: libs/cua-driver/rust/release/cua-driver-rs-*-windows-${{ matrix.arch }}-binary.zip
           if-no-files-found: error
 
-  build-macos-universal:
-    name: darwin-universal
-    needs: meta
-    runs-on: macos-15
-    steps:
-      - name: Select Xcode 26 SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          XCODE26="$(python3 -c 'import glob, re; cands = glob.glob("/Applications/Xcode_26*.app"); print(max(cands, key=lambda p: [int(x) for x in re.findall(r"\d+", p)]) if cands else "")')"
-          if [ -n "${XCODE26}" ]; then
-            echo "Selecting ${XCODE26}"
-            sudo xcode-select -s "${XCODE26}/Contents/Developer"
-            echo "DEVELOPER_DIR=${XCODE26}/Contents/Developer" >> "$GITHUB_ENV"
-          else
-            echo "::warning::No Xcode_26*.app found on runner; listing /Applications:"
-            ls -d /Applications/Xcode*.app || true
-          fi
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-path
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            libs/cua-driver
-            libs/cua
-            libs/images
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - name: Ensure Rust targets
-        working-directory: libs/cua-driver/rust
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            libs/cua-driver/rust/target
-          key: nova-cua-darwin-universal-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}
-          restore-keys: |
-            nova-cua-darwin-universal-
-      - name: Build arm64 & x86_64
-        working-directory: libs/cua-driver/rust
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          cargo build --locked -p cua-driver --release --target aarch64-apple-darwin
-          cargo build --locked -p cua-driver --release --target x86_64-apple-darwin
-      - name: Create universal binary & tarball
-        working-directory: libs/cua-driver/rust
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.meta.outputs.version }}"
-          ASSET="cua-driver-rs-${VERSION}-darwin-universal-binary.tar.gz"
-          mkdir -p release/universal
-          lipo -create \
-            target/aarch64-apple-darwin/release/cua-driver \
-            target/x86_64-apple-darwin/release/cua-driver \
-            -output release/universal/cua-driver
-          codesign --force --sign - release/universal/cua-driver
-          lipo -info release/universal/cua-driver
-          tar -czf "release/${ASSET}" -C release/universal cua-driver
-          ls -lh "release/${ASSET}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cua-darwin-universal
-          path: libs/cua-driver/rust/release/cua-driver-rs-*-darwin-universal-binary.tar.gz
-          if-no-files-found: error
-
   build-linux:
     name: linux-${{ matrix.arch }}
     needs: meta
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -258,28 +197,45 @@ jobs:
           path: libs/cua-driver/rust/release/cua-driver-rs-*-linux-${{ matrix.arch }}-binary.tar.gz
           if-no-files-found: error
 
-  publish-release:
-    name: publish GitHub Release & SHA256SUMS
-    needs: [meta, build-windows, build-macos-universal, build-linux]
+  publish-core:
+    name: publish GitHub Release (Windows & Linux)
+    needs: [meta, build-windows, build-linux]
+    if: ${{ !cancelled() && needs.meta.result == 'success' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: cua-windows-*
           path: dist
           merge-multiple: true
-      - name: Generate checksums & Nova DIGESTS snippet
-        id: sums
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cua-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums, release-meta.json & release notes
         shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHA: ${{ needs.meta.outputs.sha }}
         run: |
           set -euo pipefail
           cd dist
-          sha256sum cua-driver-rs-* > SHA256SUMS.txt
+          shopt -s nullglob
+          ARCHIVES=(cua-driver-rs-*)
+          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+            echo "::error::No Windows or Linux archives found to publish."
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           python3 - <<'PY' > notes.md
-          import json, pathlib, re
-          tag = "${{ needs.meta.outputs.tag }}"
-          ver = "${{ needs.meta.outputs.version }}"
-          sha = "${{ needs.meta.outputs.sha }}"
+          import json, os, pathlib, re
+          tag = os.environ["TAG"]
+          ver = os.environ["VERSION"]
+          sha = os.environ["SHA"]
           lines = pathlib.Path("SHA256SUMS.txt").read_text().strip().splitlines()
           digests = {}
           assets = {}
@@ -300,7 +256,7 @@ jobs:
               json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
           )
           print(f"Prebuilt Cua Driver `{ver}` for Nova from commit `{sha}`.\n")
-          print("Paste into Nova `scripts/prepare_cua.py` (optional for strict pinning; auto-latest works out of the box):\n")
+          print("Included targets: " + ", ".join(sorted(assets)) + "\n")
           print("```python")
           print(f'VERSION = "{ver}"')
           print(f'FORK_COMMIT = "{sha}"')
@@ -333,3 +289,163 @@ jobs:
               --title "Nova Cua Driver ${VERSION} (${TAG})" \
               --notes-file dist/notes.md
           fi
+
+  build-macos-universal:
+    name: darwin-universal (non-blocking)
+    needs: meta
+    if: ${{ inputs.skip_macos != true }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.mark.outputs.built }}
+    steps:
+      - name: Select Xcode 26 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE26="$(python3 -c 'import glob, re; cands = glob.glob("/Applications/Xcode_26*.app"); print(max(cands, key=lambda p: [int(x) for x in re.findall(r"\d+", p)]) if cands else "")')"
+          if [ -n "${XCODE26}" ]; then
+            echo "Selecting ${XCODE26}"
+            sudo xcode-select -s "${XCODE26}/Contents/Developer"
+            echo "DEVELOPER_DIR=${XCODE26}/Contents/Developer" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No Xcode_26*.app found on runner; listing /Applications:"
+            ls -d /Applications/Xcode*.app || true
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            libs/cua-driver
+            libs/cua
+            libs/images
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Ensure Rust targets
+        working-directory: libs/cua-driver/rust
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            libs/cua-driver/rust/target
+          key: nova-cua-darwin-universal-${{ hashFiles('libs/cua-driver/rust/Cargo.lock') }}
+          restore-keys: |
+            nova-cua-darwin-universal-
+      - name: Build arm64 & x86_64
+        working-directory: libs/cua-driver/rust
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          cargo build --locked -p cua-driver --release --target aarch64-apple-darwin
+          cargo build --locked -p cua-driver --release --target x86_64-apple-darwin
+      - name: Create universal binary & tarball
+        working-directory: libs/cua-driver/rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.meta.outputs.version }}"
+          ASSET="cua-driver-rs-${VERSION}-darwin-universal-binary.tar.gz"
+          mkdir -p release/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/cua-driver \
+            target/x86_64-apple-darwin/release/cua-driver \
+            -output release/universal/cua-driver
+          codesign --force --sign - release/universal/cua-driver
+          lipo -info release/universal/cua-driver
+          tar -czf "release/${ASSET}" -C release/universal cua-driver
+          ls -lh "release/${ASSET}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cua-darwin-universal
+          path: libs/cua-driver/rust/release/cua-driver-rs-*-darwin-universal-binary.tar.gz
+          if-no-files-found: error
+      - id: mark
+        shell: bash
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  attach-macos:
+    name: attach darwin-universal to Release
+    needs: [meta, publish-core, build-macos-universal]
+    if: ${{ !cancelled() && needs.publish-core.result == 'success' && needs.build-macos-universal.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cua-darwin-universal
+          path: macos-dist
+      - name: Merge darwin-universal into Release metadata & upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p merged
+          gh release download "$TAG" --repo "$REPO" -p "SHA256SUMS.txt" -p "release-meta.json" -D merged || true
+          cp macos-dist/cua-driver-rs-*-darwin-universal-binary.tar.gz merged/
+          cd merged
+          python3 - <<'PY' > notes.md
+          import hashlib, json, os, pathlib, re
+          tag = os.environ["TAG"]
+          ver = os.environ["VERSION"]
+          sha = os.environ["SHA"]
+
+          entries = {}
+          sums_path = pathlib.Path("SHA256SUMS.txt")
+          if sums_path.is_file():
+              for line in sums_path.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) == 2:
+                      entries[parts[1]] = parts[0]
+
+          for p in sorted(pathlib.Path(".").glob("cua-driver-rs-*-darwin-universal-binary.tar.gz")):
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              entries[p.name] = h
+
+          sums_lines = [f"{entries[fname]}  {fname}" for fname in sorted(entries)]
+          sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+          digests = {}
+          assets = {}
+          for fname in sorted(entries):
+              h = entries[fname]
+              m = re.search(r"cua-driver-rs-[^-]+-(.+)-binary\.(?:zip|tar\.gz)$", fname)
+              if m:
+                  target = m.group(1)
+                  digests[target] = h
+                  assets[target] = {"file": fname, "sha256": h}
+
+          meta = {
+              "version": ver,
+              "tag": tag,
+              "commit": sha,
+              "assets": assets,
+          }
+          pathlib.Path("release-meta.json").write_text(
+              json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          print(f"Prebuilt Cua Driver `{ver}` for Nova from commit `{sha}`.\n")
+          print("Included targets: " + ", ".join(sorted(assets)) + "\n")
+          print("```python")
+          print(f'VERSION = "{ver}"')
+          print(f'FORK_COMMIT = "{sha}"')
+          print(f'RELEASE_TAG = "{tag}"')
+          print("DIGESTS = {")
+          for k in sorted(digests):
+              print(f'    "{k}": "{digests[k]}",')
+          print("}")
+          print("```")
+          PY
+          cat SHA256SUMS.txt
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" cua-driver-rs-*-darwin-universal-binary.tar.gz SHA256SUMS.txt release-meta.json --repo "$REPO" --clobber
+          gh release edit "$TAG" --repo "$REPO" --notes-file notes.md --latest
